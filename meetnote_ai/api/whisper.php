@@ -1,185 +1,179 @@
 <?php
-include("../config.php");
-include("../includes/db.php");
+/**
+ * Whisper Transcription API Endpoint
+ * Handles file upload and processing
+ */
 
-$file = $_GET['file'] ?? '';
-$lang = $_GET['lang'] ?? 'en-US';
-$transcript = $_POST['transcript'] ?? '';
+header('Content-Type: application/json');
 
-// If transcript is submitted from frontend
-if ($transcript) {
-    // Save to database
-    $stmt = $conn->prepare("UPDATE files SET transcript = ? WHERE file_name = ?");
-    $stmt->bind_param("ss", $transcript, $file);
-    $stmt->execute();
-    
-    // Redirect to summary generation
-    header("Location: summarize.php?file=" . urlencode($file) . "&lang=" . urlencode($lang));
-    exit();
+// Load configuration and dependencies
+require_once('../includes/db.php');
+require_once('../includes/auth.php');
+require_once('../config_whisper.php');
+require_once('../includes/whisper_handler.php');
+require_once('../includes/nlp_processor.php');
+
+// Verify user is logged in
+if (!isset($_SESSION['user_id'])) {
+    http_response_code(401);
+    echo json_encode(['success' => false, 'error' => 'Unauthorized']);
+    exit;
 }
 
-// Show Web Speech API interface for recording/transcription
-include("../includes/header.php");
+try {
+    $file_id = isset($_GET['file_id']) ? (int)$_GET['file_id'] : null;
+    
+    if (!$file_id) {
+        throw new Exception('File ID is required');
+    }
+
+    // Get file from database
+    $stmt = $conn->prepare("SELECT id, file_name, language FROM files WHERE id = ? AND user_id = ?");
+    $stmt->bind_param("ii", $file_id, $_SESSION['user_id']);
+    $stmt->execute();
+    $result = $stmt->get_result();
+    
+    if ($result->num_rows === 0) {
+        throw new Exception('File not found');
+    }
+    
+    $file = $result->fetch_assoc();
+    $language = $file['language'] ?? DEFAULT_LANGUAGE;
+    
+    // Update status
+    updateFileStatus($file_id, 'processing');
+    
+    // Get uploaded file path
+    $file_path = UPLOAD_DIR . $file['file_name'];
+    
+    if (!file_exists($file_path)) {
+        throw new Exception('File not found on disk');
+    }
+
+    // Initialize handlers
+    $whisper = new WhisperHandler(OPENAI_API_KEY);
+    $nlp = new NLPProcessor();
+
+    // Step 1: Transcribe with Whisper
+    logMessage('Starting Whisper transcription for file: ' . $file['file_name']);
+    $transcript = $whisper->transcribe($file_path, $language);
+    
+    if (empty($transcript)) {
+        throw new Exception('Failed to transcribe audio');
+    }
+
+    logMessage('Transcription completed: ' . strlen($transcript) . ' characters');
+
+    // Step 2: NLP Processing
+    $summary = '';
+    $keywords = [];
+    $action_items = [];
+    $sentiment = [];
+    $highlighted_text = $transcript;
+
+    if (NLP_ENABLED) {
+        logMessage('Starting NLP analysis');
+        
+        if (ENABLE_SUMMARY) {
+            $summary = $nlp->generateSummary($transcript, SUMMARY_SENTENCES);
+            logMessage('Summary generated');
+        }
+        
+        if (ENABLE_KEYWORDS) {
+            $keywords = $nlp->extractKeywords($transcript, KEYWORDS_COUNT);
+            $highlighted_text = $nlp->highlightKeywords($transcript, $keywords);
+            logMessage('Keywords extracted: ' . count($keywords));
+        }
+        
+        if (ENABLE_ACTION_ITEMS) {
+            $action_items = $nlp->extractActionItems($transcript);
+            logMessage('Action items detected: ' . count($action_items));
+        }
+        
+        if (ENABLE_SENTIMENT) {
+            $sentiment = $nlp->analyzeSentiment($transcript);
+            logMessage('Sentiment analysis completed');
+        }
+    }
+
+    // Step 3: Save to database
+    $stmt = $conn->prepare("
+        UPDATE files SET 
+            transcript = ?, 
+            summary = ?, 
+            keywords = ?, 
+            action_items = ?, 
+            sentiment = ?, 
+            highlighted_text = ?,
+            status = 'completed',
+            completed_at = NOW()
+        WHERE id = ?
+    ");
+    
+    $keywords_json = json_encode($keywords);
+    $action_items_json = json_encode($action_items);
+    $sentiment_json = json_encode($sentiment);
+    
+    $stmt->bind_param(
+        'ssssssi',
+        $transcript,
+        $summary,
+        $keywords_json,
+        $action_items_json,
+        $sentiment_json,
+        $highlighted_text,
+        $file_id
+    );
+    
+    if (!$stmt->execute()) {
+        throw new Exception('Failed to save results to database');
+    }
+
+    logMessage('Processing completed successfully');
+
+    echo json_encode([
+        'success' => true,
+        'file_id' => $file_id,
+        'transcript' => $transcript,
+        'summary' => $summary,
+        'keywords' => $keywords,
+        'action_items' => $action_items,
+        'sentiment' => $sentiment
+    ]);
+
+} catch (Exception $e) {
+    logMessage('ERROR: ' . $e->getMessage(), true);
+    
+    if (isset($file_id)) {
+        updateFileStatus($file_id, 'error', $e->getMessage());
+    }
+    
+    http_response_code(500);
+    echo json_encode([
+        'success' => false,
+        'error' => $e->getMessage()
+    ]);
+}
+
+// Helper functions
+function updateFileStatus($file_id, $status, $error = null) {
+    global $conn;
+    $stmt = $conn->prepare("UPDATE files SET status = ?, error_message = ? WHERE id = ?");
+    $stmt->bind_param("ssi", $status, $error, $file_id);
+    $stmt->execute();
+}
+
+function logMessage($message, $is_error = false) {
+    if (!ENABLE_LOGGING) return;
+    
+    $log_file = LOG_DIR . ($is_error ? 'errors.log' : 'processing.log');
+    
+    if (!is_dir(LOG_DIR)) {
+        mkdir(LOG_DIR, 0755, true);
+    }
+    
+    $timestamp = date('Y-m-d H:i:s');
+    file_put_contents($log_file, "[$timestamp] $message\n", FILE_APPEND);
+}
+
 ?>
-
-<div class="container mt-5">
-  <div class="card p-5 text-dark shadow-lg">
-    <div class="text-center mb-5">
-      <h2>🎤 Voice Recognition</h2>
-      <p class="text-success"><strong>✅ 100% FREE - No API Key Needed!</strong></p>
-      <p class="text-muted">Using your browser's built-in speech recognition</p>
-    </div>
-
-    <!-- File Info -->
-    <div class="alert alert-info mb-4">
-      <strong>📁 File:</strong> <?php echo htmlspecialchars($file); ?><br>
-      <strong>🌍 Language:</strong> <?php echo htmlspecialchars($lang); ?>
-    </div>
-
-    <!-- Transcript Display -->
-    <div id="transcript-box" class="p-4 mb-4" style="background: #f8f9fa; border-radius: 8px; min-height: 200px; border: 2px solid #dee2e6; overflow-y: auto; max-height: 400px;">
-      <p class="text-muted" id="status" style="text-align: center; font-size: 18px;">
-        👇 Click 'Start Recording' to begin transcription
-      </p>
-      <p id="result" style="white-space: pre-wrap; display: none; font-size: 16px; line-height: 1.8;"></p>
-    </div>
-
-    <!-- Control Buttons -->
-    <div class="d-grid gap-2 mb-3">
-      <button class="btn btn-lg btn-primary" id="startBtn" onclick="startListening()" style="font-size: 18px;">
-        🎙️ Start Recording
-      </button>
-      
-      <button class="btn btn-lg btn-danger" id="stopBtn" onclick="stopListening()" style="display: none; font-size: 18px;">
-        ⏹️ Stop Recording
-      </button>
-    </div>
-
-    <!-- Submit Button -->
-    <button class="btn btn-lg btn-success w-100" id="submitBtn" onclick="submitTranscript()" style="display: none; font-size: 18px;" disabled>
-      ✅ Save & Generate Summary
-    </button>
-
-    <!-- Info -->
-    <div class="alert alert-warning mt-4" role="alert">
-      <strong>💡 Tips:</strong>
-      <ul class="mb-0">
-        <li>Speak clearly and at a normal pace</li>
-        <li>The transcription happens in real-time</li>
-        <li>Click "Stop Recording" when done</li>
-        <li>Works best in Chrome, Edge, or Safari browsers</li>
-      </ul>
-    </div>
-  </div>
-</div>
-
-<script>
-  // Web Speech API
-  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-  
-  if (!SpeechRecognition) {
-    document.getElementById('status').innerHTML = '❌ Your browser does not support Web Speech API. Please use Chrome, Edge, or Safari.';
-    document.getElementById('startBtn').disabled = true;
-  }
-  
-  const recognition = new (SpeechRecognition || function() {})();
-  let finalTranscript = "";
-  let isListening = false;
-  
-  // Convert language code
-  const langMap = {
-    'english': 'en-US',
-    'hindi': 'hi-IN',
-    'kannada': 'kn-IN',
-    'tamil': 'ta-IN',
-    'telugu': 'te-IN',
-    'marathi': 'mr-IN',
-    'spanish': 'es-ES',
-    'french': 'fr-FR',
-    'german': 'de-DE',
-    'chinese': 'zh-CN',
-    'japanese': 'ja-JP',
-    'korean': 'ko-KR'
-  };
-  
-  const userLang = "<?php echo htmlspecialchars($lang); ?>".toLowerCase();
-  const recognitionLang = langMap[userLang] || userLang || 'en-US';
-  
-  recognition.continuous = true;
-  recognition.interimResults = true;
-  recognition.lang = recognitionLang;
-  
-  recognition.onstart = function() {
-    isListening = true;
-    finalTranscript = "";
-    document.getElementById('startBtn').style.display = 'none';
-    document.getElementById('stopBtn').style.display = 'block';
-    document.getElementById('result').style.display = 'block';
-    document.getElementById('result').innerHTML = "";
-    document.getElementById('status').innerHTML = "🎙️ Listening... Speak now!";
-    document.getElementById('status').style.color = "green";
-  };
-  
-  recognition.onresult = function(event) {
-    let interimTranscript = "";
-    
-    for (let i = event.resultIndex; i < event.results.length; i++) {
-      const transcript = event.results[i][0].transcript;
-      
-      if (event.results[i].isFinal) {
-        finalTranscript += transcript + " ";
-      } else {
-        interimTranscript += transcript;
-      }
-    }
-    
-    document.getElementById('result').innerHTML = 
-      finalTranscript + '<span style="color: #999; font-style: italic;">' + interimTranscript + '</span>';
-  };
-  
-  recognition.onerror = function(event) {
-    document.getElementById('status').innerHTML = "❌ Error: " + event.error;
-    document.getElementById('status').style.color = "red";
-  };
-  
-  recognition.onend = function() {
-    isListening = false;
-    document.getElementById('startBtn').style.display = 'block';
-    document.getElementById('stopBtn').style.display = 'none';
-    document.getElementById('status').innerHTML = "✅ Recording stopped!";
-    document.getElementById('status').style.color = "green";
-    document.getElementById('submitBtn').style.display = 'block';
-    document.getElementById('submitBtn').disabled = finalTranscript.trim().length === 0;
-  };
-  
-  function startListening() {
-    finalTranscript = "";
-    document.getElementById('result').innerHTML = "";
-    document.getElementById('submitBtn').style.display = 'none';
-    recognition.start();
-  }
-  
-  function stopListening() {
-    recognition.stop();
-  }
-  
-  function submitTranscript() {
-    if (!finalTranscript.trim()) {
-      alert("No speech detected. Please try again.");
-      return;
-    }
-    
-    document.getElementById('status').innerHTML = "⏳ Saving transcript...";
-    document.getElementById('submitBtn').disabled = true;
-    
-    // Submit via form
-    const form = document.createElement('form');
-    form.method = 'POST';
-    form.innerHTML = '<input type="hidden" name="transcript" value="' + finalTranscript.replace(/"/g, '&quot;') + '">';
-    document.body.appendChild(form);
-    form.submit();
-  }
-</script>
-
-</body>
-</html>
